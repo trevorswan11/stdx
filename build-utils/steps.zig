@@ -271,6 +271,8 @@ pub const PruneConfig = struct {
     protected_roots: []const []const u8 = &.{},
     /// Cache subdirectories whose entries are deleted once they age out
     aged_dirs: []const []const u8 = &.{ "tmp", "cppcheck", "args" },
+    /// Whether stale files in the install prefix are deleted
+    prune_install: bool = true,
 };
 
 /// Adds `prune`, which deletes superseded `.zig-cache` generations and `zig-out` files outside the
@@ -280,6 +282,7 @@ pub fn addPrune(b: *std.Build, config: PruneConfig) !*std.Build.Step {
     const keep = b.option(u32, "prune-keep", "Generations kept per linked artifact (default: 2)") orelse 2;
     const age_days = b.option(u32, "prune-age-days", "Age for scratch cache entries (default: 14)") orelse 14;
     const prune_protected = b.option(bool, "prune-protected", "Let prune evict old generations of protected entries (default: false)") orelse false;
+    const prune_install = b.option(bool, "prune-install", b.fmt("Let prune delete files in the install prefix outside the install graph (default: {})", .{config.prune_install})) orelse config.prune_install;
 
     const run = b.addRunArtifact(config.runner);
     run.has_side_effects = true;
@@ -294,6 +297,7 @@ pub fn addPrune(b: *std.Build, config: PruneConfig) !*std.Build.Step {
     run.addArgs(&.{ "--keep", b.fmt("{d}", .{keep}), "--age-days", b.fmt("{d}", .{age_days}) });
     if (dry_run) run.addArg("--dry-run");
     if (prune_protected) run.addArg("--prune-protected");
+    if (!prune_install) run.addArg("--keep-install");
 
     const step = b.step("prune", "Delete superseded .zig-cache generations and stale zig-out files");
     step.dependOn(&run.step);

@@ -7,6 +7,8 @@ pub const Options = struct {
     keep: usize = 2,
     age_days: u32 = 14,
     prune_protected: bool = false,
+    // Leave the install prefix untouched
+    keep_install: bool = false,
     // In-flight builds create `o/` before writing the manifest that names it
     grace_seconds: i64 = 60 * 60,
 };
@@ -301,6 +303,7 @@ pub fn main(init: std.process.Init) !void {
             \\   --keep N           referenced generations kept per linked artifact name (default 2)
             \\   --age-days N       age for `--aged` entries (default 14)
             \\   --prune-protected  apply the generation limit to protected entries too
+            \\   --keep-install     don't delete anything in the install prefix
         , .{});
     }
 
@@ -314,6 +317,8 @@ pub fn main(init: std.process.Init) !void {
             options.dry_run = true;
         } else if (std.mem.eql(u8, arg, "--prune-protected")) {
             options.prune_protected = true;
+        } else if (std.mem.eql(u8, arg, "--keep-install")) {
+            options.keep_install = true;
         } else if (std.mem.eql(u8, arg, "--protect") and i + 1 < args.len) {
             i += 1;
             try protected_roots.append(gpa, args[i]);
@@ -354,10 +359,10 @@ pub fn main(init: std.process.Init) !void {
     try deletions.appendSlice(gpa, try planCache(gpa, entries, manifests, ctx.now, options));
     for (aged_dirs.items) |sub_path| try planAged(ctx, &deletions, sub_path);
     try planCdbFragments(ctx, &deletions);
-    const install_deletions = try planInstall(ctx, args[2], args[3]);
+    const install_deletions: []const Deletion = if (options.keep_install) &.{} else try planInstall(ctx, args[2], args[3]);
 
     try execute(ctx, cache, deletions.items);
-    var prefix = cwd.openDir(io, args[2], .{}) catch null;
+    var prefix = if (options.keep_install) null else cwd.openDir(io, args[2], .{}) catch null;
     if (prefix) |*dir| {
         defer dir.close(io);
         try execute(ctx, dir.*, install_deletions);

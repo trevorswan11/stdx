@@ -241,3 +241,7 @@
 # v3.3.1
 
 - Make allocator default constructible for newer libstdc++ versions
+
+# v3.4.0
+
+- Allow prune to optionally not destroy files in the build's install prefix

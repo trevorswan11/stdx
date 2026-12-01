@@ -69,6 +69,7 @@ try stdx.DepStamp.add(b, lib, &.{ "include/", "src/" });
 _ = try stdx.steps.addPrune(b, .{ // Declare it after every install step
     .runner = stdx_dep.artifact("prune"),
     .protected_roots = &.{b.pathFromRoot("zig-pkg")}, // expensive to rebuild, kept by default
+    .prune_install = true, // default for -Dprune-install; false leaves the install prefix untouched
 });
 ```
 
