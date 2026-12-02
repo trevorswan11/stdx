@@ -1,6 +1,6 @@
 .{
     .name = .stdx,
-    .version = "3.5.0",
+    .version = "3.5.1",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x5479474f83add874,
     .dependencies = .{

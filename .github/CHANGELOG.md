@@ -249,3 +249,7 @@
 # v3.5.0
 
 - Upgrade to Zig 0.17.1
+
+# v3.5.1
+
+- Fixed packager for updated zig version

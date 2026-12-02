@@ -67,10 +67,8 @@ pub fn init(b: *std.Build, config: struct {
         .prefix_parent_dirname = config.prefix_parent_dirname,
     };
 
-    const cleaner: *RemoveDir = .init(b, .{
-        .cwd_relative = b.pathJoin(&.{ b.install_prefix, self.prefix_parent_dirname }),
-    });
-    self.compressor.step.dependOn(&cleaner.step);
+    const cleaner: *RemoveDir = .init(b, RemoveDir.installPath(self.prefix_parent_dirname));
+    self.compressor.step.dependOn(cleaner.step);
 
     return self;
 }
