@@ -9,6 +9,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ZIG_VERSION: 0.17.1
+
 jobs:
   coverage:
     permissions:
@@ -23,7 +26,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Cache Zig Folders
         uses: actions/cache@v4
@@ -31,9 +34,9 @@ jobs:
           path: |
             ${{ env.ZIG_LOCAL_CACHE_DIR }}
             ${{ env.ZIG_GLOBAL_CACHE_DIR }}
-          key: ${{ runner.os }}-zig-${{ hashFiles('build.zig.zon') }}
+          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon') }}
           restore-keys: |
-            ${{ runner.os }}-zig-
+            ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
 
       - name: Fetch dependencies
         uses: nick-fields/retry@v3
