@@ -16,7 +16,7 @@ pub const FmtPaths = struct {
 pub const FmtStepConfig = struct {
     paths: FmtPaths,
     formatter: union(enum) {
-        /// Can error if clang-format is not found or is not the right version
+        /// The steps fail if clang-format is not found or is not the right version
         version: []const u8,
         artifact: *std.Build.Step.Compile,
     },
@@ -26,32 +26,28 @@ pub fn addFmt(b: *std.Build, config: FmtStepConfig) !struct {
     fmt: *std.Build.Step,
     fmt_check: *std.Build.Step,
 } {
-    const formatter, const checker = blk: switch (config.formatter) {
-        .version => |version| {
-            const clang_format_path = try b.findProgram(&.{"clang-format"}, &.{});
-            if (!std.mem.containsAtLeast(u8, b.run(&.{ clang_format_path, "--version" }), 1, version)) {
-                std.log.warn(
-                    "Skipping clang-format configuration as v{s} is required but could not be found",
-                    .{version},
-                );
-                return error.MismatchedClangFormatVersion;
+    const formatter, const checker = switch (config.formatter) {
+        // The version is checked when the step runs, keeping the configure phase cacheable
+        .version => |version| blk: {
+            const clang_format = b.findProgramLazy(.{ .names = &.{"clang-format"} });
+            const runners: [2]*std.Build.Step.Run = .{ b.addRunArtifact(utils.buildTool(b)), b.addRunArtifact(utils.buildTool(b)) };
+            for (runners) |runner| {
+                runner.addArgs(&.{ "checked-run", version });
+                runner.addFileArg(clang_format);
             }
-            break :blk .{
-                b.addSystemCommand(&.{clang_format_path}),
-                b.addSystemCommand(&.{clang_format_path}),
-            };
+            break :blk runners;
         },
-        .artifact => |artifact| .{ b.addRunArtifact(artifact), b.addRunArtifact(artifact) },
+        .artifact => |artifact| [2]*std.Build.Step.Run{ b.addRunArtifact(artifact), b.addRunArtifact(artifact) },
     };
 
-    const zig_fmt = b.addFmt(.{ .paths = config.paths.zig });
+    const zig_fmt = b.addFmt(.{ .paths = b.pathList(config.paths.zig) });
     formatter.addArg("-i");
     formatter.addArgs(config.paths.cxx);
     const fmt_step = b.step("fmt", "Format all project files");
     fmt_step.dependOn(&formatter.step);
     fmt_step.dependOn(&zig_fmt.step);
 
-    const zig_fmt_check = b.addFmt(.{ .paths = config.paths.zig, .check = true });
+    const zig_fmt_check = b.addFmt(.{ .paths = b.pathList(config.paths.zig), .check = true });
     checker.addArgs(&.{ "--dry-run", "--Werror" });
     checker.addArgs(config.paths.cxx);
     const fmt_check_step = b.step("fmt-check", "Check formatting of all project files");
@@ -83,13 +79,9 @@ pub fn addCppcheck(b: *std.Build, config: StaticAnalysisConfig) *std.Build.Step 
     const check_step = b.step("check", "Run static analysis on all project files");
     const cppcheck_run = b.addRunArtifact(config.cppcheck);
 
-    const installed_cppcheck_cache_path = b.cache_root.join(b.allocator, &.{"cppcheck"}) catch @panic("OOM");
     cppcheck_run.addArg("--inline-suppr");
     cppcheck_run.addPrefixedFileArg("--project=", config.cdb_gen.getCdbPath());
-    const cppcheck_cache = cppcheck_run.addPrefixedOutputDirectoryArg(
-        "--cppcheck-build-dir=",
-        installed_cppcheck_cache_path,
-    );
+    _ = cppcheck_run.addPrefixedOutputDirectoryArg("--cppcheck-build-dir=", "cppcheck");
     cppcheck_run.addArg("--check-level=exhaustive");
     cppcheck_run.addArgs(&.{ "--error-exitcode=1", "--enable=all" });
     cppcheck_run.addArgs(&.{
@@ -109,14 +101,6 @@ pub fn addCppcheck(b: *std.Build, config: StaticAnalysisConfig) *std.Build.Step 
         cppcheck_run.addPrefixedDirectoryArg("-i", ignore_path);
     };
 
-    const cppcheck_cache_install = b.addInstallDirectory(.{
-        .source_dir = cppcheck_cache,
-        .install_dir = .{ .custom = ".." },
-        .install_subdir = installed_cppcheck_cache_path,
-    });
-
-    cppcheck_cache_install.step.dependOn(&config.cppcheck.step);
-    check_step.dependOn(&cppcheck_cache_install.step);
     check_step.dependOn(&cppcheck_run.step);
     return check_step;
 }
@@ -154,8 +138,7 @@ fn runKcov(
             \\</plist>
         );
 
-        const codesign = b.findProgram(&.{"codesign"}, &.{"usr"}) catch return error.CodesignNotFound;
-        const run = b.addSystemCommand(&.{codesign});
+        const run = b.addRunFile(b.findProgramLazy(.{ .names = &.{"codesign"} }));
         run.addArgs(&.{ "-s", "-", "--entitlements" });
         run.addFileArg(entitlements.getDirectory().path(b, "osx-entitlements.xml"));
         run.addArg("-f");
@@ -241,26 +224,15 @@ pub fn addCoverage(b: *std.Build, config: CoverageConfig) !void {
             .install_subdir = merged_output_dirname,
         });
 
-        const remove: *RemoveDir = .init(b, .{
-            .cwd_relative = b.pathJoin(&.{
-                b.install_prefix,
-                merged_output_dirname,
-            }),
-        });
-        install.step.dependOn(&remove.step);
+        const remove: *RemoveDir = .init(b, RemoveDir.installPath(merged_output_dirname));
+        install.step.dependOn(remove.step);
         coverage.dependOn(&install.step);
     }
 
-    const curl = b.addRunArtifact(config.curl);
-    curl.addArg("-o");
-    const badge_file = curl.addOutputFileArg("coverage.svg");
-    const install = b.addInstallFile(badge_file, "coverage.svg");
-    curl.has_side_effects = true;
-
-    const parser: *CoverageParser = .init(b, merged.output_dir, curl);
-    parser.step.dependOn(&merged.runner.step);
-    curl.step.dependOn(&parser.step);
-    coverage.dependOn(&curl.step);
+    const badge: *CoverageParser = .init(b, merged.output_dir, config.curl);
+    badge.step.dependOn(&merged.runner.step);
+    const install = b.addInstallFile(badge.badge, "coverage.svg");
+    coverage.dependOn(badge.step);
     coverage.dependOn(&install.step);
 }
 
@@ -287,11 +259,10 @@ pub fn addPrune(b: *std.Build, config: PruneConfig) !*std.Build.Step {
     const run = b.addRunArtifact(config.runner);
     run.has_side_effects = true;
 
-    const cache_root = b.cache_root.path orelse ".";
-    run.addArg(if (std.fs.path.isAbsolute(cache_root)) cache_root else b.pathFromRoot(cache_root));
-    run.addArg(b.install_prefix);
+    run.addDirectoryArg(.cache_root);
+    run.addDirectoryArg(RemoveDir.installPath(""));
     run.addFileArg(b.addWriteFiles().add("prune-keep.txt", try installKeepList(b)));
-    run.addArg(b.pathFromRoot("."));
+    run.addArg((b.root.joinString(b.graph.arena, ".") catch @panic("OOM")));
     for (config.protected_roots) |root| run.addArgs(&.{ "--protect", root });
     for (config.aged_dirs) |dir| run.addArgs(&.{ "--aged", dir });
     run.addArgs(&.{ "--keep", b.fmt("{d}", .{keep}), "--age-days", b.fmt("{d}", .{age_days}) });
@@ -304,7 +275,8 @@ pub fn addPrune(b: *std.Build, config: PruneConfig) !*std.Build.Step {
     return step;
 }
 
-/// Every path the install graph writes, as rules for Prune.zig
+/// Every path the install graph writes, as rules for Prune.zig. The install prefix is only known
+/// when the build runs, so paths are relative to it.
 fn installKeepList(b: *std.Build) ![]const u8 {
     var rules: std.ArrayList(u8) = .empty;
     var visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
@@ -315,26 +287,38 @@ fn installKeepList(b: *std.Build) ![]const u8 {
         if ((try visited.getOrPut(b.allocator, step)).found_existing) continue;
         try pending.appendSlice(b.allocator, step.dependencies.items);
 
-        const owner = step.owner;
         if (step.cast(std.Build.Step.InstallArtifact)) |install| {
             const name = install.artifact.name;
             if (install.dest_dir) |dir| {
-                try rules.print(b.allocator, "F {s}\n", .{owner.getInstallPath(dir, install.dest_sub_path)});
-                try rules.print(b.allocator, "S {s}|lib{s}\n", .{ owner.getInstallPath(dir, ""), name });
+                const dest = install.dest_sub_path orelse install.artifact.out_filename;
+                try rules.print(b.allocator, "F {s}\n", .{installPath(b, dir, dest)});
+                try rules.print(b.allocator, "S {s}|lib{s}\n", .{ installPath(b, dir, ""), name });
             }
             for ([_]?std.Build.InstallDir{ install.pdb_dir, install.implib_dir, install.h_dir }) |maybe_dir| {
-                if (maybe_dir) |dir| try rules.print(b.allocator, "S {s}|{s}\n", .{ owner.getInstallPath(dir, ""), name });
+                if (maybe_dir) |dir| try rules.print(b.allocator, "S {s}|{s}\n", .{ installPath(b, dir, ""), name });
             }
             // Installed headers keep their own relative paths under the header directory
             if (install.h_dir) |dir| for (install.artifact.installed_headers.items) |header| switch (header) {
-                .file => |file| try rules.print(b.allocator, "F {s}\n", .{owner.getInstallPath(dir, file.dest_rel_path)}),
-                .directory => |tree| try rules.print(b.allocator, "D {s}\n", .{owner.getInstallPath(dir, tree.dest_rel_path)}),
+                .file => |file| try rules.print(b.allocator, "F {s}\n", .{installPath(b, dir, file.dest_rel_path)}),
+                .directory => |tree| try rules.print(b.allocator, "D {s}\n", .{installPath(b, dir, tree.dest_rel_path)}),
             };
         } else if (step.cast(std.Build.Step.InstallDir)) |install| {
-            try rules.print(b.allocator, "D {s}\n", .{owner.getInstallPath(install.options.install_dir, install.options.install_subdir)});
+            try rules.print(b.allocator, "D {s}\n", .{installPath(b, install.options.install_dir, install.options.install_subdir)});
         } else if (step.cast(std.Build.Step.InstallFile)) |install| {
-            try rules.print(b.allocator, "F {s}\n", .{owner.getInstallPath(install.dir, install.dest_rel_path)});
+            try rules.print(b.allocator, "F {s}\n", .{installPath(b, install.dir, install.dest_rel_path)});
         }
     }
     return rules.items;
+}
+
+/// Where `dir`/`sub_path` lands relative to the install prefix, assuming the default layout
+fn installPath(b: *std.Build, dir: std.Build.InstallDir, sub_path: []const u8) []const u8 {
+    const base = switch (dir) {
+        .prefix => "",
+        .lib => "lib",
+        .bin => "bin",
+        .header => "include",
+        .custom => |custom| custom,
+    };
+    return b.pathJoin(&.{ base, sub_path });
 }

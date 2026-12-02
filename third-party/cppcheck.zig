@@ -24,7 +24,7 @@ pub fn build(b: *std.Build, config: Config) !Dependency {
 
     // The path needs to be fixed on windows due to cppcheck internals
     const cfg_path = blk: {
-        const raw_cfg_path = try root.getPath3(b, null).toString(b.allocator);
+        const raw_cfg_path = try upstream.builder.root.joinString(b.allocator, ".");
         if (target.result.os.tag == .windows) {
             break :blk try std.mem.replaceOwned(u8, b.allocator, raw_cfg_path, "\\", "/");
         }

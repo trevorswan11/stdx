@@ -176,7 +176,7 @@ fn buildBfd(self: *const Self) struct { Artifact, bfd.ConfigHeaders } {
     mod.addConfigHeader(configs.bfdver);
 
     mod.addCMacro("HAVE_CONFIG_H", "1");
-    mod.addCMacro("DEBUGDIR", b.fmt("\"{s}\"", .{b.pathJoin(&.{ b.install_prefix, "lib", "bfdebug" })}));
+    mod.addCMacro("DEBUGDIR", b.fmt("\"{s}\"", .{"/usr/lib/debug"}));
     mod.linkLibrary(self.libiberty);
     mod.linkLibrary(self.libsframe);
     mod.addIncludePath(root);

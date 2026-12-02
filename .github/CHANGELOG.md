@@ -245,3 +245,7 @@
 # v3.4.0
 
 - Allow prune to optionally not destroy files in the build's install prefix
+
+# v3.5.0
+
+- Upgrade to Zig 0.17.1

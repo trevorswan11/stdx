@@ -78,7 +78,7 @@ pub fn configHeader(
         .PACKAGE_TARNAME = "elfutils",
         .PACKAGE_URL = "http://elfutils.org/",
         .PACKAGE_VERSION = version_str,
-        .SIZEOF_LONG = config.target.result.cTypeByteSize(.long),
+        .SIZEOF_LONG = config.target.result.cTypeByteSize(.long).?,
         .STDC_HEADERS = true,
         .STRERROR_R_CHAR_P = null,
         .USE_BZLIB = null,

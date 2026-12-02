@@ -79,56 +79,57 @@ pub const Deletion = struct {
     label: []const u8 = "",
 };
 
+/// Prefix indices the build runner registers with its cache (see lib/compiler/Maker.zig). Paths
+/// under prefix 0 are absolute or relative to the cwd.
+const build_root_prefix = 4;
+
+/// One input of a binary `std.Build.Cache` manifest
+const Record = struct { digest: *const Cache.BinDigest, prefix: u8, path: []const u8 };
+
+/// Walks the consecutive `Cache.Manifest.File` records of a manifest, stopping at the terminator
+const Records = struct {
+    contents: []const u8,
+    offset: usize = 0,
+
+    fn next(it: *Records) ?Record {
+        const File = Cache.Manifest.File;
+        const off: File.Offset = @fromBackingInt(@intCast(it.offset));
+        const file = off.getFallibleConst(it.contents) catch return null;
+        const path = off.pathFallible(it.contents) catch return null;
+        it.offset += File.sizeOf(path.len);
+        return .{ .digest = &file.digest, .prefix = file.flags.prefix, .path = path };
+    }
+};
+
 /// Computes the `o/` digest a manifest resolves to on a cache hit
 pub fn outputDigest(manifest_name: []const u8, contents: []const u8) ?[32]u8 {
     if (manifest_name.len != 32) return null;
-    var name_bin: [16]u8 = undefined;
+    var name_bin: Cache.BinDigest = undefined;
     _ = std.fmt.hexToBytes(&name_bin, manifest_name) catch return null;
 
     var hasher = Cache.hasher_init;
     hasher.update(&name_bin);
-    var lines = std.mem.splitScalar(u8, contents, '\n');
-    _ = lines.next() orelse return null;
-    while (lines.next()) |line| {
-        const fields = parseLine(line) orelse continue;
-        var file_bin: [16]u8 = undefined;
-        _ = std.fmt.hexToBytes(&file_bin, fields.digest) catch return null;
-        hasher.update(&file_bin);
-    }
-    var out: [16]u8 = undefined;
+    var records: Records = .{ .contents = contents };
+    while (records.next()) |record| hasher.update(record.digest);
+    var out: Cache.BinDigest = undefined;
     hasher.final(&out);
     return std.fmt.bytesToHex(out, .lower);
-}
-
-const Line = struct { digest: []const u8, path: []const u8 };
-
-fn parseLine(line: []const u8) ?Line {
-    // size inode mtime digest prefix path, where the path may contain spaces
-    var rest = std.mem.trimEnd(u8, line, "\r");
-    var fields: [5][]const u8 = undefined;
-    for (&fields) |*field| {
-        const space = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
-        field.* = rest[0..space];
-        rest = rest[space + 1 ..];
-    }
-    if (fields[3].len != 32) return null;
-    return .{ .digest = fields[3], .path = rest };
 }
 
 /// Inputs from protected roots mark an entry as expensive to rebuild. Project objects may include
 /// protected headers, so anything with a project input outside them is never protected.
 pub fn isProtected(contents: []const u8, project_root: []const u8, protected_roots: []const []const u8) bool {
     var saw_protected = false;
-    var lines = std.mem.splitScalar(u8, contents, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        const fields = parseLine(line) orelse continue;
+    var records: Records = .{ .contents = contents };
+    while (records.next()) |record| {
+        if (record.prefix == build_root_prefix) return false;
+        if (record.prefix != 0) continue;
         const in_protected = for (protected_roots) |root| {
-            if (pathWithin(fields.path, root)) break true;
+            if (pathWithin(record.path, root)) break true;
         } else false;
         if (in_protected) {
             saw_protected = true;
-        } else if (pathWithin(fields.path, project_root)) return false;
+        } else if (pathWithin(record.path, project_root)) return false;
     }
     return saw_protected;
 }
@@ -136,11 +137,9 @@ pub fn isProtected(contents: []const u8, project_root: []const u8, protected_roo
 /// The `o/<digest>` directories a manifest's inputs live in
 pub fn cacheInputs(gpa: std.mem.Allocator, contents: []const u8) ![]const [32]u8 {
     var inputs: std.ArrayList([32]u8) = .empty;
-    var lines = std.mem.splitScalar(u8, contents, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        const fields = parseLine(line) orelse continue;
-        if (cacheDigestIn(fields.path)) |digest| try inputs.append(gpa, digest);
+    var records: Records = .{ .contents = contents };
+    while (records.next()) |record| {
+        if (cacheDigestIn(record.path)) |digest| try inputs.append(gpa, digest);
     }
     return inputs.items;
 }
@@ -232,7 +231,7 @@ pub fn planCache(
             };
         } else if (now - manifest.mtime > options.grace_seconds) {
             try deletions.append(gpa, .{
-                .path = try std.fmt.allocPrint(gpa, "h/{s}.txt", .{manifest.name}),
+                .path = try std.fmt.allocPrint(gpa, "h/{s}", .{manifest.name}),
                 .bytes = 0,
                 .reason = .orphan_manifest,
                 .is_dir = false,
@@ -378,11 +377,21 @@ fn loadManifests(ctx: Context, project_root: []const u8, protected_roots: []cons
     defer dir.close(ctx.io);
     var it = dir.iterate();
     while (try it.next(ctx.io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".txt")) continue;
-        const name = entry.name[0 .. entry.name.len - ".txt".len];
-        const contents = dir.readFileAlloc(ctx.io, entry.name, ctx.gpa, .unlimited) catch continue;
+        if (entry.kind != .file) continue;
+        const name = entry.name;
+        const stat = try dir.statFile(ctx.io, name, .{});
+        // Text manifests from Zig 0.16 and earlier are never read again
+        if (std.mem.endsWith(u8, name, ".txt")) {
+            try manifests.append(ctx.gpa, .{
+                .name = try ctx.gpa.dupe(u8, name),
+                .digest = @splat(0),
+                .mtime = stat.mtime.toSeconds(),
+                .protected = false,
+            });
+            continue;
+        }
+        const contents = dir.readFileAlloc(ctx.io, name, ctx.gpa, .unlimited) catch continue;
         const digest = outputDigest(name, contents) orelse continue;
-        const stat = try dir.statFile(ctx.io, entry.name, .{});
         try manifests.append(ctx.gpa, .{
             .name = try ctx.gpa.dupe(u8, name),
             .digest = digest,
@@ -495,10 +504,12 @@ fn fragmentSource(gpa: std.mem.Allocator, contents: []const u8) ?[]const u8 {
 }
 
 /// The keep-list has one rule per line: `F <path>` keeps a file, `D <dir>` keeps a subtree, and
-/// `S <dir>|<stem>` keeps files in `dir` named `<stem>.<ext>` (PDBs and import libraries).
+/// `S <dir>|<stem>` keeps files in `dir` named `<stem>.<ext>` (PDBs and import libraries). Paths are
+/// relative to the install prefix.
 fn planInstall(ctx: Context, prefix: []const u8, keep_list: []const u8) ![]Deletion {
     var deletions: std.ArrayList(Deletion) = .empty;
-    const rules = Io.Dir.cwd().readFileAlloc(ctx.io, keep_list, ctx.gpa, .unlimited) catch return deletions.items;
+    const relative_rules = Io.Dir.cwd().readFileAlloc(ctx.io, keep_list, ctx.gpa, .unlimited) catch return deletions.items;
+    const rules = try absoluteRules(ctx.gpa, prefix, relative_rules);
     var dir = Io.Dir.cwd().openDir(ctx.io, prefix, .{ .iterate = true }) catch return deletions.items;
     defer dir.close(ctx.io);
 
@@ -517,6 +528,22 @@ fn planInstall(ctx: Context, prefix: []const u8, keep_list: []const u8) ![]Delet
         });
     }
     return deletions.items;
+}
+
+/// Resolves each rule's path against the install prefix
+fn absoluteRules(gpa: std.mem.Allocator, prefix: []const u8, rules: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, rules, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len < 2) continue;
+        try out.appendSlice(gpa, line[0..2]);
+        try out.appendSlice(gpa, prefix);
+        if (line.len > 2 and line[2] != '|') try out.append(gpa, std.fs.path.sep);
+        try out.appendSlice(gpa, line[2..]);
+        try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn isInstalled(rules: []const u8, path: []const u8) bool {
@@ -558,7 +585,7 @@ fn execute(ctx: Context, root: Io.Dir, deletions: []const Deletion) !void {
         var locked: std.ArrayList(Io.File) = .empty;
         defer for (locked.items) |file| file.close(ctx.io);
         const available = for (deletion.manifests) |name| {
-            const path = try std.fmt.allocPrint(ctx.gpa, "h/{s}.txt", .{name});
+            const path = try std.fmt.allocPrint(ctx.gpa, "h/{s}", .{name});
             const file = root.openFile(ctx.io, path, .{
                 .mode = .read_write,
                 .lock = .exclusive,
@@ -574,7 +601,7 @@ fn execute(ctx: Context, root: Io.Dir, deletions: []const Deletion) !void {
         locked.clearRetainingCapacity();
 
         for (deletion.manifests) |name| {
-            const path = try std.fmt.allocPrint(ctx.gpa, "h/{s}.txt", .{name});
+            const path = try std.fmt.allocPrint(ctx.gpa, "h/{s}", .{name});
             root.deleteFile(ctx.io, path) catch |err| {
                 try ctx.out.print("failed to delete {s}: {t}\n", .{ path, err });
             };
@@ -603,7 +630,7 @@ fn report(ctx: Context, entries: []Entry, manifests: []const Manifest) !void {
     var rows: [row_labels.len]Row = @splat(.{});
     for (entries) |entry| {
         const row: usize = if (referenced.get(entry.digest)) |protected|
-            (if (protected) 0 else 1 + @as(usize, @intFromEnum(entry.kind)))
+            (if (protected) 0 else 1 + @as(usize, @backingInt(entry.kind)))
         else
             4;
         rows[row].count += 1;
@@ -627,9 +654,9 @@ fn report(ctx: Context, entries: []Entry, manifests: []const Manifest) !void {
 }
 
 fn summarize(ctx: Context, cache: []const Deletion, install: []const Deletion) !void {
-    var totals: [@typeInfo(Reason).@"enum".fields.len]struct { count: usize = 0, bytes: u64 = 0 } = @splat(.{});
+    var totals: [@typeInfo(Reason).@"enum".field_names.len]struct { count: usize = 0, bytes: u64 = 0 } = @splat(.{});
     for ([_][]const Deletion{ cache, install }) |list| for (list) |deletion| {
-        const total = &totals[@intFromEnum(deletion.reason)];
+        const total = &totals[@backingInt(deletion.reason)];
         total.count += 1;
         total.bytes += deletion.bytes;
     };
@@ -638,7 +665,7 @@ fn summarize(ctx: Context, cache: []const Deletion, install: []const Deletion) !
     var bytes: u64 = 0;
     for (totals, 0..) |total, i| {
         if (total.count == 0) continue;
-        const reason: Reason = @enumFromInt(i);
+        const reason: Reason = @fromBackingInt(@intCast(i));
         try ctx.out.print("  {s:<42} {d:>6} {Bi:>10.1}\n", .{ reason.label(), total.count, total.bytes });
         bytes += total.bytes;
     }
@@ -651,14 +678,26 @@ fn summarize(ctx: Context, cache: []const Deletion, install: []const Deletion) !
 
 const testing = std.testing;
 
+/// A binary manifest whose inputs are absolute `paths`
 fn fakeManifest(gpa: std.mem.Allocator, paths: []const []const u8) ![]u8 {
-    var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(gpa, "0\n");
+    const File = Cache.Manifest.File;
+    const header_len = @offsetOf(File, "path_start");
+    var bytes: std.ArrayList(u8) = .empty;
     for (paths, 0..) |path, i| {
-        const digest: [16]u8 = @splat(@intCast(i + 1));
-        try text.print(gpa, "10 1 1 {x} 0 {s}\n", .{ &digest, path });
+        const file: File = .{
+            .size = 10,
+            .inode = 1,
+            .mtime = 1,
+            .digest = @splat(@intCast(i + 1)),
+            .flags = .{ .is_directory = false, .metadata_only = false, .prefix = 0 },
+            .path_start = .{},
+        };
+        try bytes.appendSlice(gpa, std.mem.asBytes(&file)[0..header_len]);
+        try bytes.appendSlice(gpa, path);
+        try bytes.appendNTimes(gpa, 0, File.sizeOf(path.len) - header_len - path.len);
     }
-    return text.items;
+    try bytes.append(gpa, 0);
+    return bytes.items;
 }
 
 test "output digest matches a manifest written by std.Build.Cache" {
@@ -672,29 +711,34 @@ test "output digest matches a manifest written by std.Build.Cache" {
     try tmp.dir.writeFile(io, .{ .sub_path = "source.cc", .data = "int x;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "header.inc", .data = "#define X 1\n" });
 
-    var cache: Cache = .{
-        .io = io,
-        .gpa = gpa,
-        .manifest_dir = try tmp.dir.createDirPathOpen(io, "h", .{}),
-        .cwd = cwd,
-    };
-    cache.addPrefix(.{ .path = null, .handle = tmp.dir });
-    defer cache.manifest_dir.close(io);
+    var manifest_dir = try tmp.dir.createDirPathOpen(io, "h", .{ .open_options = .{ .iterate = true } });
+    defer manifest_dir.close(io);
+    var cache: Cache = .{ .io = io, .gpa = gpa, .manifest_dir = manifest_dir, .cwd = cwd };
+    const tmp_path = try std.fs.path.join(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+    const root: Cache.Directory = .{ .path = tmp_path, .handle = tmp.dir };
+    cache.addPrefix(root);
 
     var man = cache.obtain();
     defer man.deinit();
     man.hash.addBytes("-O2 -std=c++23");
-    _ = try man.addFile("source.cc", null);
-    try testing.expect(!try man.hit());
-    // Depfile entries arrive after the miss, like a C object's headers
-    try man.addFilePost("header.inc");
-    const expected = man.final();
-    try man.writeManifest();
+    _ = try man.addInputPath(.{ .root_dir = root, .sub_path = "source.cc" }, .{});
+    var diag: Cache.Manifest.CheckDiagnostic = undefined;
+    try testing.expect(try man.checkProgressless(&diag) != .hit);
+    // Discovered entries arrive after the miss, like a C object's headers
+    try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = .{ .root_dir = root, .sub_path = "header.inc" } } });
+    const expected = man.missDigestHex();
+    try man.finalize();
 
-    const manifest_name = man.hex_digest;
-    const contents = try cache.manifest_dir.readFileAlloc(io, &(manifest_name ++ ".txt".*), gpa, .unlimited);
+    // The manifest is the only file named by a digest
+    var it = manifest_dir.iterate();
+    const manifest_name = while (try it.next(io)) |entry| {
+        if (entry.name.len == Cache.hex_digest_len) break try gpa.dupe(u8, entry.name);
+    } else return error.ManifestNotWritten;
+    defer gpa.free(manifest_name);
+    const contents = try manifest_dir.readFileAlloc(io, manifest_name, gpa, .unlimited);
     defer gpa.free(contents);
-    try testing.expectEqualStrings(&expected, &outputDigest(&manifest_name, contents).?);
+    try testing.expectEqualStrings(&expected, &outputDigest(manifest_name, contents).?);
 }
 
 test "protection needs protected inputs and no project inputs" {
@@ -768,7 +812,7 @@ test "plan keeps protected and newest generations, drops superseded ones" {
     try testing.expectEqual(Reason.old_generation, old.reason);
     try testing.expectEqualStrings("m3", old.manifests[0]);
     try testing.expectEqual(Reason.superseded, deleted.get("o/" ++ comptime digest('8')).?.reason);
-    try testing.expectEqual(Reason.orphan_manifest, deleted.get("h/orphan.txt").?.reason);
+    try testing.expectEqual(Reason.orphan_manifest, deleted.get("h/orphan").?.reason);
 
     // With --prune-protected the protected archives follow the same generation limit
     for (&entries) |*entry| entry.manifests = .empty;
@@ -834,6 +878,15 @@ test "install keep-list rules" {
     try testing.expect(!isInstalled(posix_rules, "/home/p/zig-out/bin/ghoti-old"));
     try testing.expect(!isInstalled(posix_rules, "/home/p/zig-out/lib/libghoti-old.so"));
     try testing.expect(!isInstalled(posix_rules, "/home/p/zig-out/tests/parser"));
+}
+
+test "keep-list rules resolve against the install prefix" {
+    const rules = try absoluteRules(testing.allocator, "/home/p/zig-out", "F bin/ghoti\nS lib|libghoti\nS |root\n");
+    defer testing.allocator.free(rules);
+    try testing.expect(isInstalled(rules, "/home/p/zig-out/bin/ghoti"));
+    try testing.expect(isInstalled(rules, "/home/p/zig-out/lib/libghoti.a"));
+    try testing.expect(isInstalled(rules, "/home/p/zig-out/root.pdb"));
+    try testing.expect(!isInstalled(rules, "/home/p/zig-out/bin/ghoti-old"));
 }
 
 test "paths fold case only where the filesystem does" {

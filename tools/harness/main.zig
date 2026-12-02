@@ -163,7 +163,7 @@ const Instrumentor = struct {
         errdefer freeArgs(internal_allocator, &zig_args);
 
         while (args_iter.next()) |arg| {
-            const mut_arg = try internal_allocator.dupeZ(u8, arg);
+            const mut_arg = try internal_allocator.dupeSentinel(u8, arg, 0);
             try zig_args.append(internal_allocator, mut_arg);
         }
 

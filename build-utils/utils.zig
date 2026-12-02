@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const CDBGenerator = @import("CDBGenerator.zig");
 const ArrayList = @import("array_list.zig").ArrayList;
 
 pub const base_cxx_flags = [_][]const u8{
@@ -13,6 +12,7 @@ pub const base_cxx_flags = [_][]const u8{
     "-Wshadow",
     "-Wno-gnu-statement-expression",
     "-Wno-gnu-statement-expression-from-macro-expansion",
+    "-Wno-c2y-extensions",
     "-DSPDLOG_COMPILED_LIB",
 };
 
@@ -160,11 +160,7 @@ pub fn createExecutable(
                 step,
                 config.install_dir,
                 config.install_only,
-            )) |run| {
-                if (b.args) |args| {
-                    run.addArgs(args);
-                }
-            }
+            )) |run| run.addPassthruArgs();
         },
         .standalone => {},
     }
@@ -187,14 +183,17 @@ pub fn collectFiles(
     config: CollectFilesConfig,
 ) ![]const []const u8 {
     const io = b.graph.io;
-    var dir = try b.build_root.handle.openDir(io, directory, .{ .iterate = true });
+    var dir = try b.root.openDir(io, directory, .{ .iterate = true });
     defer dir.close(io);
+    // Re-run configure when files are added or removed anywhere under `directory`
+    b.dependOnDirectoryContents(b.path(directory));
 
     var walker = try dir.walk(b.allocator);
     defer walker.deinit();
 
     var paths: ArrayList([]const u8) = .init(b);
     outer: while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) b.dependOnDirectoryContents(b.path(b.pathJoin(&.{ directory, entry.path })));
         if (entry.kind != .file) continue;
         for (config.allowed_extensions) |ext| {
             if (std.mem.endsWith(u8, entry.basename, ext)) break;
@@ -245,4 +244,28 @@ pub fn tryAppendExe(
         return std.fmt.allocPrint(allocator, "{s}.exe", .{raw_path}) catch @panic("OOM");
     }
     return allocator.dupe(u8, raw_path) catch @panic("OOM");
+}
+
+/// Absolute path of the directory containing `b`'s build.zig
+pub fn buildRootPath(b: *std.Build) []const u8 {
+    return b.root.joinString(b.graph.arena, ".") catch @panic("OOM");
+}
+
+var build_tool: ?*std.Build.Step.Compile = null;
+
+/// The runner for stdx's own build steps (see BuildTool.zig). It's compiled from an embedded copy
+/// of its source, so it works from any consumer's builder.
+pub fn buildTool(b: *std.Build) *std.Build.Step.Compile {
+    if (build_tool) |tool| return tool;
+    const source = b.addWriteFiles().add("BuildTool.zig", @embedFile("BuildTool.zig"));
+    const tool = b.addExecutable(.{
+        .name = "stdx-build-tool",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    build_tool = tool;
+    return tool;
 }

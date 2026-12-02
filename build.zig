@@ -43,7 +43,7 @@ pub fn addFrameworkSearchPaths(mod: *std.Build.Module, target: std.Build.Resolve
         return;
     }
 
-    if (b.sysroot orelse b.graph.environ_map.get("SDKROOT")) |sdkroot| {
+    if (b.graph.environ_map.get("SDKROOT")) |sdkroot| {
         mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sdkroot}) });
         mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdkroot}) });
     }
@@ -146,8 +146,8 @@ pub fn build(b: *std.Build) !void {
                 .{
                     .artifact = tests.stdx_tests,
                     .include_patterns = &.{
-                        try b.build_root.join(b.allocator, &.{ProjectPaths.src}),
-                        try b.build_root.join(b.allocator, &.{ProjectPaths.include}),
+                        try b.root.joinString(b.allocator, ProjectPaths.src),
+                        try b.root.joinString(b.allocator, ProjectPaths.include),
                     },
                 },
             },
@@ -158,7 +158,7 @@ pub fn build(b: *std.Build) !void {
         // Last, so the keep-list sees every install step
         _ = try steps.addPrune(b, .{
             .runner = prune_runner,
-            .protected_roots = &.{b.pathFromRoot("zig-pkg")},
+            .protected_roots = &.{(b.root.joinString(b.graph.arena, "zig-pkg") catch @panic("OOM"))},
         });
     }
 }
@@ -223,10 +223,10 @@ fn addBuildTests(b: *std.Build) void {
     verify.has_side_effects = true;
     verify.addArgs(&.{
         b.graph.zig_exe,
-        b.pathFromRoot("."),
-        b.pathFromRoot(deptrack_fixture),
-        b.pathJoin(&.{ b.cache_root.path orelse ".zig-cache", "tmp", "verify-deps" }),
+        (b.root.joinString(b.graph.arena, ".") catch @panic("OOM")),
+        (b.root.joinString(b.graph.arena, deptrack_fixture) catch @panic("OOM")),
     });
+    verify.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "tmp/verify-deps"));
     const verify_step = b.step("verify-deps", "Check that editing each kind of C++ dependency triggers a rebuild");
     verify_step.dependOn(&verify.step);
 
@@ -577,7 +577,7 @@ fn addTooling(b: *std.Build, config: struct {
                 .cppcheck = cppcheck_art,
                 .cdb_gen = cdb_gen,
             });
-            check_step.dependOn(&cdb_gen.step);
+            check_step.dependOn(cdb_gen.step);
         }
     }
 
