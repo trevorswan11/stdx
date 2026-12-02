@@ -166,7 +166,7 @@ pub fn configHeader(
         .HAVE_LONG_LONG_INT = true,
         .HAVE_LSETEA = null,
         .HAVE_LSETXATTR = true,
-        .HAVE_LSTAT = true,
+        .HAVE_LSTAT = !is_windows,
         .HAVE_LSTAT_EMPTY_STRING_BUG = null,
         .HAVE_LUTIMES = true,
         .HAVE_LZ4HC_H = null,
