@@ -160,6 +160,11 @@ fn cacheDigestIn(path: []const u8) ?[32]u8 {
     return null;
 }
 
+/// Absolute and free of `.`/`..` components, so `pathWithin` can compare it to manifest paths
+pub fn resolveRoot(gpa: std.mem.Allocator, cwd: []const u8, root: []const u8) ![]const u8 {
+    return std.fs.path.resolveAlloc(gpa, &.{ cwd, root });
+}
+
 fn isSeparator(c: u8) bool {
     return c == '/' or c == '\\';
 }
@@ -350,7 +355,12 @@ pub fn main(init: std.process.Init) !void {
         .out = &stdout_writer.interface,
     };
 
-    const manifests = try loadManifests(ctx, args[4], protected_roots.items);
+    // Manifests record absolute paths, but `Build.Path` roots arrive relative and end in `.`
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    const project_root = try resolveRoot(gpa, cwd_path, args[4]);
+    for (protected_roots.items) |*root| root.* = try resolveRoot(gpa, cwd_path, root.*);
+
+    const manifests = try loadManifests(ctx, project_root, protected_roots.items);
     const entries = try loadEntries(ctx);
     try report(ctx, entries, manifests);
 
@@ -761,6 +771,31 @@ test "protection needs protected inputs and no project inputs" {
 
     const posix_llvm = try fakeManifest(a, &.{"/home/p/zig-pkg/llvm-pkg/llvm/lib/Support/APInt.cpp"});
     try testing.expect(isProtected(posix_llvm, "/home/p", &.{"/home/p/zig-pkg/llvm-pkg"}));
+}
+
+test "roots from build paths match absolute manifest paths once resolved" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `Build.Path.joinString(".")` yields a cwd-relative dependency root and a `.`-suffixed project root
+    const windows = @import("builtin").os.tag == .windows;
+    const cwd = if (windows) "C:\\p" else "/home/p";
+    const raw_project = if (windows) "C:\\p\\." else "/home/p/.";
+    const raw_llvm = if (windows) "zig-pkg\\llvm-pkg\\." else "zig-pkg/llvm-pkg/.";
+    const llvm_src = if (windows) "C:\\p\\zig-pkg\\llvm-pkg\\llvm\\lib\\Support\\APInt.cpp" else "/home/p/zig-pkg/llvm-pkg/llvm/lib/Support/APInt.cpp";
+    const our_src = if (windows) "C:\\p\\lib\\compiler\\src\\linker.cc" else "/home/p/lib/compiler/src/linker.cc";
+
+    const llvm_only = try fakeManifest(a, &.{llvm_src});
+    const ours = try fakeManifest(a, &.{ our_src, llvm_src });
+    try testing.expect(!isProtected(llvm_only, raw_project, &.{raw_llvm}));
+
+    const project = try resolveRoot(a, cwd, raw_project);
+    const roots: []const []const u8 = &.{try resolveRoot(a, cwd, raw_llvm)};
+    try testing.expectEqualStrings(cwd, project);
+    try testing.expect(isProtected(llvm_only, project, roots));
+    try testing.expect(!isProtected(ours, project, roots));
 }
 
 test "plan keeps protected and newest generations, drops superseded ones" {

@@ -257,3 +257,7 @@
 # v3.5.2
 
 - The `cloc` util now reads from a file to circumvent CLI arg limitations on windows
+
+# v3.5.3
+
+- `prune` resolves its project and `--protect` roots before matching them against manifest paths, so roots built from a `Build.Path` protect their entries again
