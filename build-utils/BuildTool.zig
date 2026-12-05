@@ -4,7 +4,7 @@
 //!   build-tool cdb <frags-dir> <build-root> <out-file> [<copy-dir>]
 //!   build-tool badge <coverage-dir> <curl-exe> <out-svg>
 //!   build-tool rmdir <path>
-//!   build-tool cloc <root> <file>...
+//!   build-tool cloc <root> <list-file>
 //!   build-tool checked-run <version> <exe> <arg>...
 //!
 //! This file must stay self-contained: consumers compile it from an embedded copy.
@@ -32,8 +32,8 @@ pub fn main(init: std.process.Init) !void {
         Io.Dir.cwd().deleteTree(io, rest[0]) catch |err|
             std.process.fatal("unable to recursively delete path '{s}': {t}", .{ rest[0], err });
     } else if (std.mem.eql(u8, command, "cloc")) {
-        if (rest.len < 1) usage();
-        try countLines(gpa, io, rest[0], rest[1..]);
+        if (rest.len != 2) usage();
+        try countLines(gpa, io, rest[0], rest[1]);
     } else if (std.mem.eql(u8, command, "checked-run")) {
         if (rest.len < 2) usage();
         try checkedRun(gpa, io, rest[0], rest[1], rest[2..]);
@@ -66,7 +66,7 @@ fn usage() noreturn {
         \\  build-tool cdb <frags-dir> <build-root> <out-file> [<copy-dir>]
         \\  build-tool badge <coverage-dir> <curl-exe> <out-svg>
         \\  build-tool rmdir <path>
-        \\  build-tool cloc <root> <file>...
+        \\  build-tool cloc <root> <list-file>
         \\  build-tool checked-run <version> <exe> <arg>...
     , .{});
 }
@@ -210,12 +210,15 @@ const LOCResult = struct {
     }
 };
 
-fn countLines(gpa: std.mem.Allocator, io: Io, root_path: []const u8, files: []const []const u8) !void {
+/// Counts lines in each file of `list_path` (one path per line, relative to `root_path`)
+fn countLines(gpa: std.mem.Allocator, io: Io, root_path: []const u8, list_path: []const u8) !void {
+    const list = try Io.Dir.cwd().readFileAlloc(io, list_path, gpa, .unlimited);
     var root = try Io.Dir.cwd().openDir(io, root_path, .{});
     defer root.close(io);
 
     var result: LOCResult = .{};
-    for (files) |file| {
+    var files = std.mem.tokenizeAny(u8, list, "\r\n");
+    while (files.next()) |file| {
         const contents = try root.readFileAlloc(io, file, gpa, .unlimited);
         var it = std.mem.tokenizeAny(u8, contents, "\r\n");
         var lines: usize = 0;

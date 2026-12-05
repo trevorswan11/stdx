@@ -253,3 +253,7 @@
 # v3.5.1
 
 - Fixed packager for updated zig version
+
+# v3.5.2
+
+- The `cloc` util now reads from a file to circumvent CLI arg limitations on windows

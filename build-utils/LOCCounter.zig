@@ -15,7 +15,9 @@ pub fn init(b: *std.Build, options: struct {
     run.setName("cloc");
     run.has_side_effects = true;
     run.addArgs(&.{ "cloc", utils.buildRootPath(b) });
-    run.addArgs(options.counted_files);
+
+    const list = std.mem.join(b.allocator, "\n", options.counted_files) catch @panic("OOM");
+    run.addFileArg(b.addWriteFiles().add("cloc-files.txt", list));
 
     const cloc_step = b.step("cloc", "Count lines of code across the project");
     cloc_step.dependOn(&run.step);
