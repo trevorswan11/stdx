@@ -265,3 +265,7 @@
 # v3.5.4
 
 - Finally allow TRY macro to be used in nested expressions without raising a showing error
+
+# v3.5.5
+
+- The `clang-format` step now reads from a file to circumvent CLI arg limitations on windows

@@ -40,16 +40,19 @@ pub fn addFmt(b: *std.Build, config: FmtStepConfig) !struct {
         .artifact => |artifact| [2]*std.Build.Step.Run{ b.addRunArtifact(artifact), b.addRunArtifact(artifact) },
     };
 
+    // The file list goes through a generated file to prevent arg overflow
+    const cxx_list = b.addWriteFiles().add("fmt-files.txt", try std.mem.join(b.allocator, "\n", config.paths.cxx));
+
     const zig_fmt = b.addFmt(.{ .paths = b.pathList(config.paths.zig) });
     formatter.addArg("-i");
-    formatter.addArgs(config.paths.cxx);
+    formatter.addPrefixedFileArg("--files=", cxx_list);
     const fmt_step = b.step("fmt", "Format all project files");
     fmt_step.dependOn(&formatter.step);
     fmt_step.dependOn(&zig_fmt.step);
 
     const zig_fmt_check = b.addFmt(.{ .paths = b.pathList(config.paths.zig), .check = true });
     checker.addArgs(&.{ "--dry-run", "--Werror" });
-    checker.addArgs(config.paths.cxx);
+    checker.addPrefixedFileArg("--files=", cxx_list);
     const fmt_check_step = b.step("fmt-check", "Check formatting of all project files");
     fmt_check_step.dependOn(&checker.step);
     fmt_check_step.dependOn(&zig_fmt_check.step);

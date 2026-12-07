@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(stdx
-    VERSION 3.5.4
+    VERSION 3.5.5
     LANGUAGES CXX
 )
 
