@@ -17,7 +17,7 @@ TEST_CASE("Result traits") {
     STATIC_CHECK_FALSE(Result<i32>);
 }
 
-TEST_CASE("Try macro usage") {
+TEST_CASE("TRY macro usage") {
     result<i32, std::string_view> res;
     const auto                    unwrap = [&] -> option<err<std::string_view>> {
         const auto val{TRY(res)};
@@ -33,6 +33,22 @@ TEST_CASE("Try macro usage") {
     const auto err{unwrap()};
     REQUIRE(err);
     CHECK(err->error() == str);
+}
+
+TEST_CASE("Nested TRY") {
+    result<result<i32, std::string_view>, std::string_view> res;
+    result<i32, std::string_view>                           inner;
+
+    const auto unwrap = [&] -> option<err<std::string_view>> {
+        CHECK(TRY(TRY(res)));
+        const auto val{TRY(res)};
+        CHECK(val == 2);
+        return none;
+    };
+
+    inner.emplace(2);
+    res.emplace(inner);
+    CHECK_FALSE(unwrap());
 }
 
 TEST_CASE("Discarded results") {

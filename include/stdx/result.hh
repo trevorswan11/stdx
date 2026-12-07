@@ -6,6 +6,7 @@
 
 #include "stdx/option.hh"
 #include "stdx/type_traits.hh"
+#include "stdx/utility.hh"
 
 namespace stdx {
 
@@ -68,14 +69,19 @@ template <typename E, typename... Args>
     return err<E>{E{std::forward<Args>(args)...}};
 }
 
+// Uses a counted name for the inner expression to prevent shadowing
+#define TRY_COUNTED(expr, num)                                      \
+    __extension__({                                                 \
+        auto&& CONCAT(_e, num) = (expr);                            \
+        if (!(CONCAT(_e, num)).has_value()) {                       \
+            return ::stdx::err{std::move(CONCAT(_e, num)).error()}; \
+        }                                                           \
+        std::move(CONCAT(_e, num)).value();                         \
+    })
+
 // A hack to imitate the 'try' keyword in zig using GNU Statement Expressions
 // https://gcc.gnu.org/onlinedocs/gcc/Statement-Exprs.html
-#define TRY(expr)                                                           \
-    __extension__({                                                         \
-        auto&& _e = (expr);                                                 \
-        if (!_e.has_value()) { return ::stdx::err{std::move(_e).error()}; } \
-        std::move(_e).value();                                              \
-    })
+#define TRY(expr) TRY_COUNTED(expr, __COUNTER__)
 
 template <typename T> struct is_result : std::false_type {};
 template <typename T, typename E> struct is_result<detail::valued_result<T, E>> : std::true_type {};

@@ -261,3 +261,7 @@
 # v3.5.3
 
 - `prune` resolves its project and `--protect` roots before matching them against manifest paths, so roots built from a `Build.Path` protect their entries again
+
+# v3.5.4
+
+- Finally allow TRY macro to be used in nested expressions without raising a showing error
