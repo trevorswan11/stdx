@@ -9,6 +9,8 @@ const libarchive = @import("../third-party/libarchive.zig");
 
 const root_build = @import("../build.zig");
 pub const stdx_profile_define = "-DSTDX_PROFILE";
+/// Also traces the per-allocation hooks, such as `arena::alloc`, in the code compiled with it
+pub const stdx_profile_fine_define = "-DSTDX_PROFILE_FINE";
 
 fn BuildHarnessTestConfig(Stdx: type) type {
     return struct {
