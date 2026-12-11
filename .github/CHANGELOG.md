@@ -269,3 +269,7 @@
 # v3.5.5
 
 - The `clang-format` step now reads from a file to circumvent CLI arg limitations on windows
+
+# v3.6.0
+
+- Add `PROFILE_FINE_FUNCTION` to prevent consumers' profile logs from being muddied with allocations
