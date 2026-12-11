@@ -55,10 +55,6 @@ const stdx_dep = b.dependency("stdx", .{
 const libstdx = stdx_dep.artifact("stdx");
 ```
 
-`PROFILE_FINE_FUNCTION()` marks hooks that run once per allocation or element, like `arena::alloc`.
-They trace only in code compiled with `STDX_PROFILE_FINE`, so a profile of a long run stays small.
-Add `stdx.builders.stdx_profile_fine_define` to your C++ flags to trace them too.
-
 ##### Build Maintenance Helpers
 
 `stdx`'s build module also carries helpers for the C++ build itself:
