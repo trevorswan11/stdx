@@ -68,7 +68,9 @@ pub fn build(b: *std.Build) !void {
     const dist_flags: []const []const u8 = &.{ "-DNDEBUG", "-DSTDX_DIST" };
 
     const profile = b.option(bool, "profile", "Enable chromium tracing") orelse false;
+    const profile_fine = b.option(bool, "profile-fine", "With -Dprofile, also trace each allocation") orelse false;
     if (profile) compiler_flags.append(builders.stdx_profile_define);
+    if (profile and profile_fine) compiler_flags.append(builders.stdx_profile_fine_define);
     if (run_cdb_gen) CDBGenerator.addCdbFlags(b, &compiler_flags.wrapped);
 
     switch (optimize) {

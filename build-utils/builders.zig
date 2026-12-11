@@ -9,6 +9,7 @@ const libarchive = @import("../third-party/libarchive.zig");
 
 const root_build = @import("../build.zig");
 pub const stdx_profile_define = "-DSTDX_PROFILE";
+pub const stdx_profile_fine_define = "-DSTDX_PROFILE_FINE";
 
 fn BuildHarnessTestConfig(Stdx: type) type {
     return struct {

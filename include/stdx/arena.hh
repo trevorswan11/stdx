@@ -209,7 +209,7 @@ class arena {
     }
 
     [[nodiscard]] auto alloc(usize size, usize align) -> void* {
-        PROFILE_FUNCTION();
+        PROFILE_FINE_FUNCTION();
         ASSERT(align != 0 && (align & (align - 1)) == 0, "Alignment must be a power of two");
         if (size > BlockSize || BlockSize - size < align - 1) { return alloc_large(size, align); }
 
