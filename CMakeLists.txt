@@ -18,7 +18,7 @@ option(STDX_FETCH_MAGIC_ENUM "Fetch magic_enum library automatically via FetchCo
 option(STDX_FETCH_UNORDERED_DENSE "Fetch unordered_dense library automatically via FetchContent" ON)
 option(STDX_FETCH_GSL "Fetch GSL library automatically via FetchContent" ON)
 option(STDX_PROFILE "Enable chromium tracing" OFF)
-option(STDX_PROFILE_FINE "With STDX_PROFILE, also trace each allocation" OFF)
+option(STDX_PROFILE_FINE "With STDX_PROFILE, also trace hot paths like frequent allocations" OFF)
 option(STDX_WARNINGS_AS_ERRORS "Treat compile warnings as errors" ON)
 
 # Version info for config.h
