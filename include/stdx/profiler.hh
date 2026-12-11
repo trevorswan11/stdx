@@ -41,8 +41,6 @@ class timer {
     ::stdx::timer PROFILE_CONCAT(timer, __LINE__) { name }
 #define PROFILE_FUNCTION() PROFILE_SCOPE(__PRETTY_FUNCTION__)
 
-// A hook run once per allocation or element, traced only where the code including it is
-// compiled with `STDX_PROFILE_FINE`, so a profile of a long run stays small
 #ifdef STDX_PROFILE_FINE
 #    define PROFILE_FINE_FUNCTION() PROFILE_FUNCTION()
 #else
