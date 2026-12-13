@@ -273,3 +273,7 @@
 # v3.6.0
 
 - Add `PROFILE_FINE_FUNCTION` to prevent consumers' profile logs from being muddied with allocations
+
+# v3.7.0
+
+- Improve performance of allocation harness
