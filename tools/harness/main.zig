@@ -77,7 +77,7 @@ fn atexitReport() callconv(.c) void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    instrumentor = .init(init.io);
+    instrumentor = .init(init.io, if (build_opts.track_live_allocations) .table else .headers);
     _ = atexit(atexitReport);
 
     const args = try instrumentor.getCArgs(init.minimal.args);
@@ -95,17 +95,34 @@ const Instrumentor = struct {
         size: usize,
         offset: usize,
         requested: usize,
-        magic: usize = header_magic,
+        magic: usize,
 
         pub fn valid(self: *const AllocHeader) bool {
-            return self.offset < self.size and self.magic == header_magic;
+            return self.offset < self.size and (self.magic == counted_magic or self.magic == uncounted_magic);
+        }
+
+        fn of(key: usize) *AllocHeader {
+            return @ptrFromInt(key - header_size);
         }
     };
 
-    const header_magic = 0xDEADBEEF;
+    // A block the counters include, one made while tracking was off, and one already freed
+    const counted_magic = 0xDEADBEEF;
+    const uncounted_magic = 0xDEADBEA7;
+    const freed_magic = 0xDEADF4EE;
     const header_size = @sizeOf(AllocHeader);
+    const alignment = @max(16, @alignOf(std.c.max_align_t));
+
+    /// How a free is known to be of a counted block
+    const LiveTracking = enum {
+        /// By the block's own header, with no shared state
+        headers,
+        /// By a locked table of live addresses, which never reads the header of a foreign pointer
+        table,
+    };
 
     io: std.Io,
+    tracking: LiveTracking,
 
     args: ?struct {
         zig_conv: std.ArrayList([:0]u8) = .empty,
@@ -117,7 +134,7 @@ const Instrumentor = struct {
     node_counter: std.atomic.Value(u64) = .init(0),
     byte_counter: std.atomic.Value(u64) = .init(0),
 
-    // A plain atomic spinlock for pre-init locking
+    // A plain atomic spinlock for pre-init locking, taken only under table tracking
     live_lock: std.atomic.Mutex = .unlocked,
     live_allocations: std.AutoHashMap(usize, void),
 
@@ -125,11 +142,12 @@ const Instrumentor = struct {
     live_tombstones: usize = 0,
     const max_tombstone_fraction = 8;
 
-    pub fn init(io: std.Io) Instrumentor {
+    pub fn init(io: std.Io, tracking: LiveTracking) Instrumentor {
         instrumentor_active = true;
         instrumentor_ready = true;
         return .{
             .io = io,
+            .tracking = tracking,
             .live_allocations = .init(internal_allocator),
         };
     }
@@ -178,78 +196,78 @@ const Instrumentor = struct {
 
     const AllocError = error{ AllocationFailed, PtrStoreFailed };
 
-    fn alloc(self: *Instrumentor, size: usize) AllocError!*anyopaque {
-        const alignment = comptime @max(16, @alignOf(std.c.max_align_t));
+    // A block with its header in front, stamped with `magic`
+    fn rawAlloc(size: usize, magic: usize) ?usize {
         const total = size + alignment + header_size;
+        const mem = internal_allocator.alloc(u8, total) catch return null;
+        const base_ptr = @intFromPtr(mem.ptr);
+        const aligned_ptr = std.mem.alignForward(usize, base_ptr + header_size, alignment);
+        AllocHeader.of(aligned_ptr).* = .{
+            .size = total,
+            .offset = aligned_ptr - base_ptr,
+            .requested = size,
+            .magic = magic,
+        };
+        return aligned_ptr;
+    }
 
-        _ = self.total_nodes.fetchAdd(1, .acq_rel);
-        _ = self.total_alloc.fetchAdd(@intCast(total), .acq_rel);
-        _ = self.node_counter.fetchAdd(1, .acq_rel);
+    // Marks the block freed so a second free of it has a chance of being caught
+    fn rawFree(key: usize) void {
+        const header = AllocHeader.of(key);
+        const slice = @as([*]u8, @ptrFromInt(key - header.offset))[0..header.size];
+        header.magic = freed_magic;
+        internal_allocator.free(slice);
+    }
 
-        const mem = internal_allocator.alloc(u8, total) catch |err| {
-            std.log.err("harness: underlying allocation of {d} bytes failed: {s}", .{ total, @errorName(err) });
+    fn alloc(self: *Instrumentor, size: usize) AllocError!*anyopaque {
+        const key = rawAlloc(size, counted_magic) orelse {
+            std.log.err("harness: underlying allocation of {d} bytes failed", .{size});
             return error.AllocationFailed;
         };
-        errdefer internal_allocator.free(mem);
-        const base_ptr = mem.ptr;
+        if (self.tracking == .table and self.putKey(key) == null) {
+            rawFree(key);
+            return error.PtrStoreFailed;
+        }
 
-        const aligned_ptr = blk: {
-            const ptr = std.mem.alignForward(
-                usize,
-                @intFromPtr(base_ptr) + header_size,
-                alignment,
-            );
-
-            const result = self.putKey(ptr);
-            break :blk result orelse return error.PtrStoreFailed;
-        };
-
-        const header = @as(
-            *AllocHeader,
-            @ptrFromInt(aligned_ptr - header_size),
-        );
-        header.* = .{
-            .size = total,
-            .offset = aligned_ptr - @intFromPtr(base_ptr),
-            .requested = size,
-        };
-        _ = self.byte_counter.fetchAdd(header.requested, .acq_rel);
-        return @ptrFromInt(aligned_ptr);
+        _ = self.total_nodes.fetchAdd(1, .monotonic);
+        _ = self.total_alloc.fetchAdd(AllocHeader.of(key).size, .monotonic);
+        _ = self.node_counter.fetchAdd(1, .acq_rel);
+        _ = self.byte_counter.fetchAdd(size, .acq_rel);
+        return @ptrFromInt(key);
     }
 
     const DeallocError = error{ InvalidFree, HeapCorruption };
 
     fn dealloc(self: *Instrumentor, ptr: ?*anyopaque) DeallocError!void {
-        const p = ptr orelse return;
+        const key = @intFromPtr(ptr orelse return);
+        if (self.tracking == .headers) {
+            return self.release(key);
+        }
 
         // Locks are manual here to prevent two lock/unlock cycles in one function
         self.lockLive();
         defer self.live_lock.unlock();
 
-        const key = @intFromPtr(p);
         if (!self.containsKey(key)) {
             return error.InvalidFree;
         }
+        try self.release(key);
+        _ = self.removeKey(key);
+    }
 
-        const header = blk: {
-            const header = @as(
-                *const AllocHeader,
-                @ptrFromInt(key - header_size),
-            );
-
-            if (!header.valid()) {
-                return error.HeapCorruption;
-            }
-            break :blk header;
-        };
+    // Frees a counted block, leaving any other for the caller to judge
+    fn release(self: *Instrumentor, key: usize) DeallocError!void {
+        const header = AllocHeader.of(key);
+        if (header.magic == uncounted_magic or header.magic == freed_magic) {
+            return error.InvalidFree;
+        }
+        if (!header.valid()) {
+            return error.HeapCorruption;
+        }
 
         _ = self.byte_counter.fetchSub(header.requested, .acq_rel);
         _ = self.node_counter.fetchSub(1, .acq_rel);
-        _ = self.removeKey(key);
-
-        const base_ptr = key - header.offset;
-        const slice = @as([*]u8, @ptrFromInt(base_ptr))[0..header.size];
-        internal_allocator.free(slice);
+        rawFree(key);
     }
 
     fn lockLive(self: *Instrumentor) void {
@@ -351,42 +369,20 @@ export fn alloc(size: usize) callconv(.c) ?*anyopaque {
     if (!instrumentor_active) {
         @branchHint(.unlikely);
 
-        // Always allocate with a header so `deallocInternal` can safely read it backwards.
-        const alignment = comptime @max(16, @alignOf(std.c.max_align_t));
-        const total = size + alignment + Instrumentor.header_size;
-
-        const mem = Instrumentor.internal_allocator.alloc(u8, total) catch return null;
-        const base_ptr = @intFromPtr(mem.ptr);
-        const aligned_ptr = std.mem.alignForward(
-            usize,
-            base_ptr + Instrumentor.header_size,
-            alignment,
-        );
-
-        const header = @as(*Instrumentor.AllocHeader, @ptrFromInt(aligned_ptr - Instrumentor.header_size));
-        header.* = .{
-            .size = total,
-            .offset = aligned_ptr - base_ptr,
-            .requested = size,
-        };
-        return @ptrFromInt(aligned_ptr);
+        // Always allocate with a header so a free can read it backwards
+        const key = Instrumentor.rawAlloc(size, Instrumentor.uncounted_magic) orelse return null;
+        return @ptrFromInt(key);
     }
     return instrumentor.alloc(size) catch null;
 }
 
 fn deallocInternal(ptr: *anyopaque) void {
     const key = @intFromPtr(ptr);
-    if (key >= Instrumentor.header_size) {
-        const header: *const Instrumentor.AllocHeader = @ptrFromInt(key - Instrumentor.header_size);
-        if (header.valid()) {
-            // Recover the original base_ptr and free the full instrumented block.
-            const base_ptr = key - header.offset;
-            const slice = @as([*]u8, @ptrFromInt(base_ptr))[0..header.size];
-            return Instrumentor.internal_allocator.free(slice);
-        }
+    if (key >= Instrumentor.header_size and Instrumentor.AllocHeader.of(key).valid()) {
+        return Instrumentor.rawFree(key);
     }
 
-    @panic("Heap corruption or invalid uninstrumented free detected");
+    @panic("Heap corruption, double free or invalid uninstrumented free detected");
 }
 
 export fn dealloc(ptr: ?*anyopaque) callconv(.c) void {
@@ -426,7 +422,7 @@ test "Exposed alloc/dealloc pre-init" {
 }
 
 test "Active flag (re)setting" {
-    var inst: Instrumentor = .init(testing.io);
+    var inst: Instrumentor = .init(testing.io, .headers);
     errdefer inst.deinit();
     try std.testing.expect(instrumentor_active);
     inst.deinit();
@@ -434,7 +430,7 @@ test "Active flag (re)setting" {
 }
 
 test "Exposed alloc/dealloc post-init" {
-    instrumentor = .init(testing.io);
+    instrumentor = .init(testing.io, .headers);
     defer instrumentor.deinit();
 
     const mem = alloc(8);
@@ -442,8 +438,8 @@ test "Exposed alloc/dealloc post-init" {
     dealloc(mem);
 }
 
-test "Correct allocation pipeline" {
-    var inst: Instrumentor = .init(testing.io);
+fn checkAllocationPipeline(tracking: Instrumentor.LiveTracking) !void {
+    var inst: Instrumentor = .init(testing.io, tracking);
     defer inst.deinit();
 
     for ([_]usize{ 1, 4, 16, 31, 65, 1024 }) |size| {
@@ -455,7 +451,7 @@ test "Correct allocation pipeline" {
         try testing.expectEqual(addr % 16, 0);
 
         const header_ptr = @as(*Instrumentor.AllocHeader, @ptrFromInt(addr - Instrumentor.header_size));
-        try testing.expectEqual(Instrumentor.header_magic, header_ptr.magic);
+        try testing.expectEqual(Instrumentor.counted_magic, header_ptr.magic);
         try testing.expectEqual(size, header_ptr.requested);
         try testing.expect(header_ptr.offset >= Instrumentor.header_size);
 
@@ -469,7 +465,7 @@ test "Correct allocation pipeline" {
 }
 
 test "Detect double free" {
-    var inst: Instrumentor = .init(testing.io);
+    var inst: Instrumentor = .init(testing.io, .table);
     defer inst.deinit();
 
     const ptr = try inst.alloc(32);
@@ -478,7 +474,7 @@ test "Detect double free" {
 }
 
 test "Detect invalid free" {
-    var inst: Instrumentor = .init(testing.io);
+    var inst: Instrumentor = .init(testing.io, .table);
     defer inst.deinit();
 
     const ptr = try testing.allocator.alloc(u8, 32);
@@ -486,8 +482,8 @@ test "Detect invalid free" {
     try testing.expectError(error.InvalidFree, inst.dealloc(@ptrCast(ptr)));
 }
 
-test "Detect header corruption" {
-    var inst: Instrumentor = .init(testing.io);
+fn checkHeaderCorruption(tracking: Instrumentor.LiveTracking) !void {
+    var inst: Instrumentor = .init(testing.io, tracking);
     defer inst.deinit();
     const ptr = try inst.alloc(32);
 
@@ -496,12 +492,12 @@ test "Detect header corruption" {
     header_ptr.magic = 0xBADF00D;
     try testing.expectError(error.HeapCorruption, inst.dealloc(ptr));
 
-    header_ptr.magic = Instrumentor.header_magic;
+    header_ptr.magic = Instrumentor.counted_magic;
     try inst.dealloc(ptr);
 }
 
 test "Tracking churn rehashes tombstones" {
-    var inst: Instrumentor = .init(testing.io);
+    var inst: Instrumentor = .init(testing.io, .table);
     defer inst.deinit();
 
     // Hold the live count just under the 80% grow threshold so only rehashing clears tombstones
@@ -527,8 +523,8 @@ test "Tracking churn rehashes tombstones" {
     try testing.expectEqual(0, inst.node_counter.load(.acquire));
 }
 
-test "Concurrent allocation stress" {
-    var inst: Instrumentor = .init(testing.io);
+fn checkConcurrentStress(tracking: Instrumentor.LiveTracking) !void {
+    var inst: Instrumentor = .init(testing.io, tracking);
     defer inst.deinit();
     var threads: [4]std.Thread = undefined;
 
@@ -558,4 +554,53 @@ test "Concurrent allocation stress" {
 
     try testing.expectEqual(0, inst.node_counter.load(.acquire));
     try testing.expectEqual(0, inst.byte_counter.load(.acquire));
+}
+
+const both_trackings = [_]Instrumentor.LiveTracking{ .headers, .table };
+
+test "Correct allocation pipeline" {
+    for (both_trackings) |tracking| try checkAllocationPipeline(tracking);
+}
+
+test "Detect header corruption" {
+    for (both_trackings) |tracking| try checkHeaderCorruption(tracking);
+}
+
+test "Concurrent allocation stress" {
+    for (both_trackings) |tracking| try checkConcurrentStress(tracking);
+}
+
+test "Header tracking counts without a table" {
+    var inst: Instrumentor = .init(testing.io, .headers);
+    defer inst.deinit();
+
+    const ptr = try inst.alloc(24);
+    try testing.expectEqual(0, inst.live_allocations.count());
+    try testing.expectEqual(1, inst.node_counter.load(.acquire));
+    try testing.expectEqual(24, inst.byte_counter.load(.acquire));
+
+    try inst.dealloc(ptr);
+    try testing.expectEqual(0, inst.node_counter.load(.acquire));
+    try testing.expectEqual(0, inst.byte_counter.load(.acquire));
+    try testing.expectEqual(1, inst.total_nodes.load(.acquire));
+}
+
+test "A block made while tracking is off is never counted" {
+    for (both_trackings) |tracking| {
+        instrumentor = .init(testing.io, tracking);
+        defer instrumentor.deinit();
+
+        harness_pause_tracking();
+        const mem = alloc(8);
+        harness_resume_tracking();
+        try testing.expect(mem != null);
+        try testing.expectEqual(0, instrumentor.node_counter.load(.acquire));
+
+        const counted = alloc(8);
+        try testing.expectError(error.InvalidFree, instrumentor.dealloc(mem));
+        dealloc(mem);
+        try testing.expectEqual(1, instrumentor.node_counter.load(.acquire));
+        dealloc(counted);
+        try testing.expectEqual(0, instrumentor.node_counter.load(.acquire));
+    }
 }

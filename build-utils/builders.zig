@@ -21,6 +21,8 @@ fn BuildHarnessTestConfig(Stdx: type) type {
         cxx_flags: []const []const u8,
         profile: bool,
         fail_on_leak: bool = true,
+        /// Checks each free against a locked table of live addresses instead of the block header
+        track_live_allocations: bool = false,
         /// Catch2 and libstdx are added automatically
         link_libraries: []const *std.Build.Step.Compile = &.{},
         include_paths: []const std.Build.LazyPath = &.{},
@@ -92,6 +94,7 @@ pub fn strappedTest(b: *std.Build, config: BuildStrappedTestConfig) *std.Build.S
 
     const options = b.addOptions();
     options.addOption(bool, "fail_on_leak", config.fail_on_leak);
+    options.addOption(bool, "track_live_allocations", config.track_live_allocations);
     test_exe.root_module.addImport("build_opts", options.createModule());
 
     var runner_cxx_flags = ArrayList([]const u8).fromSlice(b, config.cxx_flags);
@@ -189,6 +192,7 @@ pub fn fuzzTest(b: *std.Build, config: BuildFuzzTestConfig) *std.Build.Step.Comp
 
     const options = b.addOptions();
     options.addOption(bool, "fail_on_leak", config.fail_on_leak);
+    options.addOption(bool, "track_live_allocations", config.track_live_allocations);
     test_exe.root_module.addImport("build_opts", options.createModule());
 
     test_exe.root_module.addCSourceFiles(.{
